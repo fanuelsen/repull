@@ -3,7 +3,7 @@
 # tag would end up inside the shipped repull binary. The runtime stage is
 # scratch, so there is no runtime base image to pin.
 # Renovate keeps tag and digest current (pinDigests in renovate.json).
-FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS builder
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 
 # GOTOOLCHAIN=local: never download a different toolchain mid-build.
 ENV GOTOOLCHAIN=local CGO_ENABLED=0

@@ -5,13 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
 	"github.com/fanuelsen/repull/internal/docker"
+	"github.com/fanuelsen/repull/internal/engine"
 	"github.com/fanuelsen/repull/internal/notify"
 	sanitizepkg "github.com/fanuelsen/repull/internal/sanitize"
 )
@@ -33,6 +34,17 @@ const groupTimeout = 10 * time.Minute
 // version, not once per cycle. Only accessed from the single update goroutine.
 var checkedOptInImages = make(map[string]bool)
 
+// lastFailure holds the error last notified per group label, so a failure
+// that repeats every cycle (registry down, image deleted upstream) is sent to
+// Discord once instead of every interval. A successful run clears it. Only
+// accessed from the single update goroutine.
+var lastFailure = make(map[string]string)
+
+// warnedPinned holds digest-pinned image references already warned about, so
+// the warning is logged once per process. Only accessed from the single update
+// goroutine.
+var warnedPinned = make(map[string]bool)
+
 // WarnImageProvidedOptIns logs a warning for each opted-in container whose
 // io.repull.enable=true label is defined by the image itself. Docker merges
 // image labels into container labels, so an image shipping the label enrolls
@@ -40,18 +52,18 @@ var checkedOptInImages = make(map[string]bool)
 // operator, decided that future pushes of the tag get deployed automatically.
 // The opt-in still stands (the merged label may equally have been set by the
 // operator; the two are indistinguishable), but it must not happen silently.
-func WarnImageProvidedOptIns(ctx context.Context, cli *client.Client, containers []container.InspectResponse) {
+func WarnImageProvidedOptIns(ctx context.Context, cli *engine.Client, containers []engine.Container) {
 	for _, c := range containers {
 		if checkedOptInImages[c.Image] {
 			continue
 		}
-		labels, err := docker.GetImageConfigLabels(ctx, cli, c.Image)
+		img, err := cli.ImageInspect(ctx, c.Image)
 		if err != nil {
 			// Transient inspect failure: retry on the next cycle.
 			continue
 		}
 		checkedOptInImages[c.Image] = true
-		if labels[EnableLabel] == "true" {
+		if img.Config.Labels[EnableLabel] == "true" {
 			log.Printf("[WARN] Image %s sets %s=true in its own labels: the image author has opted containers using it into auto-updates. If that is not intended, override the label on the container (e.g. %s=false) or stop using the image.",
 				sanitize(imageNameOf(c)), EnableLabel, EnableLabel)
 		}
@@ -59,9 +71,9 @@ func WarnImageProvidedOptIns(ctx context.Context, cli *client.Client, containers
 }
 
 // imageNameOf returns the container's image reference for display, falling
-// back to the image ID when the config is missing.
-func imageNameOf(c container.InspectResponse) string {
-	if c.Config != nil && c.Config.Image != "" {
+// back to the image ID when the config has no image.
+func imageNameOf(c engine.Container) string {
+	if c.Config.Image != "" {
 		return c.Config.Image
 	}
 	return truncateDigest(c.Image)
@@ -72,40 +84,62 @@ func imageNameOf(c container.InspectResponse) string {
 // parallel) for safety. Groups are independent: a failure in one group is
 // logged and reported, but the remaining groups are still processed. Returns
 // the combined errors of all failed groups, or nil if every group succeeded.
-// With cleanup enabled, replaced images are removed after a successful update.
-func UpdateGroups(ctx context.Context, cli *client.Client, groups map[string][]container.InspectResponse, dryRun bool, cleanup bool, notifier *notify.Notifier) error {
+// Groups are processed in sorted key order so update order and logs are
+// deterministic. With cleanup enabled, replaced images are removed after a
+// successful update.
+func UpdateGroups(ctx context.Context, cli *engine.Client, groups map[string][]engine.Container, dryRun bool, cleanup bool, notifier *notify.Notifier) error {
 	// Track containers recreated during this update cycle.
 	// This is used to resolve stale network_mode references when containers
 	// use network_mode: service:X (which Docker stores as container:<id>).
 	recreated := make(docker.RecreatedContainers)
 
 	var errs []error
-	for groupKey, containers := range groups {
-		// Stop between groups on shutdown: in-flight work is bounded by the
-		// group context, and rollbacks run on detached contexts, so breaking
-		// here is always safe.
-		if ctx.Err() != nil {
-			log.Println("[INFO] Shutdown requested, skipping remaining groups")
-			break
+	for _, groupKey := range slices.Sorted(maps.Keys(groups)) {
+		// A group is pulled and compared as one image, but its key comes from
+		// compose labels, which an image can set (Docker merges image labels)
+		// to place its container in another service's group. Split by image
+		// here, at the point of use, so no key can mix two images: each is
+		// updated on its own and neither blocks the other.
+		byImage := make(map[string][]engine.Container)
+		for _, c := range groups[groupKey] {
+			byImage[c.Config.Image] = append(byImage[c.Config.Image], c)
 		}
-		if len(containers) == 0 {
-			continue
-		}
+		for _, image := range slices.Sorted(maps.Keys(byImage)) {
+			containers := byImage[image]
+			// Stop between groups on shutdown. A group whose recreation has begun
+			// finishes on a committed context (see updateGroup); one still pulling
+			// is aborted by the cancellation and returns an error below.
+			if ctx.Err() != nil {
+				log.Println("[INFO] Shutdown requested, skipping remaining groups")
+				return errors.Join(errs...)
+			}
 
-		// Each group gets its own deadline so one slow group (big image, slow
-		// registry, stalled daemon) cannot eat the time budget of the others.
-		groupCtx, cancel := context.WithTimeout(ctx, groupTimeout)
-		err := updateGroup(groupCtx, cli, groupKey, containers, dryRun, cleanup, notifier, recreated)
-		cancel()
-		if err != nil {
-			// Sanitize the error text as well as the group key: pull errors can
-			// echo registry-controlled response bodies, and this error is logged
-			// both here and by main without further escaping. Flattening %w to
-			// %s loses errors.Is/As matching, which nothing relies on — the
-			// joined error is only ever logged.
-			errText := sanitize(err.Error())
-			log.Printf("[ERROR] %s: %s — continuing with remaining groups", sanitize(groupKey), errText)
-			errs = append(errs, fmt.Errorf("%s: %s", sanitize(groupKey), errText))
+			// Each group gets its own deadline so one slow group (big image, slow
+			// registry, stalled daemon) cannot eat the time budget of the others.
+			groupCtx, cancel := context.WithTimeout(ctx, groupTimeout)
+			label := groupLabel(groupKey, containers)
+			if len(byImage) > 1 {
+				label += " (" + image + ")"
+			}
+			err := updateGroup(groupCtx, cli, label, containers, dryRun, cleanup, notifier, recreated)
+			cancel()
+			if err != nil {
+				// Sanitize the error text as well as the group key: pull errors can
+				// echo registry-controlled response bodies, and this error is logged
+				// both here and by main without further escaping. Flattening %w to
+				// %s loses errors.Is/As matching, which nothing relies on — the
+				// joined error is only ever logged.
+				errText := sanitize(err.Error())
+				log.Printf("[ERROR] %s: %s — continuing with remaining groups", sanitize(label), errText)
+				errs = append(errs, fmt.Errorf("%s: %s", sanitize(label), errText))
+				// A shutdown that cancels a pull is not a failure worth an alert.
+				if ctx.Err() == nil && lastFailure[label] != errText {
+					notifier.SendError(sanitize(label), errText)
+					lastFailure[label] = errText
+				}
+			} else {
+				delete(lastFailure, label)
+			}
 		}
 	}
 
@@ -114,25 +148,36 @@ func UpdateGroups(ctx context.Context, cli *client.Client, groups map[string][]c
 
 // updateGroup pulls the group's image and recreates any of its containers that
 // are running an outdated image.
-func updateGroup(ctx context.Context, cli *client.Client, groupKey string, containers []container.InspectResponse, dryRun bool, cleanup bool, notifier *notify.Notifier, recreated docker.RecreatedContainers) error {
+func updateGroup(ctx context.Context, cli *engine.Client, groupKey string, containers []engine.Container, dryRun bool, cleanup bool, notifier *notify.Notifier, recreated docker.RecreatedContainers) error {
 	log.Printf("[INFO] Checking %s (%d container(s))", sanitize(groupKey), len(containers))
 
 	// Get image name from first container (all containers in a group share the same image)
 	imageName := containers[0].Config.Image
 
-	// Pull latest image
+	// A reference pinned by digest (image@sha256:...) always resolves to the
+	// same image: there is nothing to pull or update.
+	if strings.Contains(imageName, "@") {
+		if !warnedPinned[imageName] {
+			log.Printf("[WARN] %s uses an image pinned by digest (%s) and can never be updated; pin a tag instead or remove the %s label",
+				sanitize(groupKey), sanitize(imageName), EnableLabel)
+			warnedPinned[imageName] = true
+		}
+		return nil
+	}
+
+	// Pull latest image, with credentials from Docker's config.json for
+	// private registries.
 	log.Printf("[INFO] Pulling image %s", sanitize(imageName))
-	if err := docker.PullImage(ctx, cli, imageName); err != nil {
-		notifier.SendError(sanitize(groupKey), fmt.Sprintf("Failed to pull image %s: %v", sanitize(imageName), err))
+	if err := cli.ImagePull(ctx, imageName, docker.RegistryAuthFor(imageName)); err != nil {
 		return fmt.Errorf("failed to pull image %s: %w", sanitize(imageName), err)
 	}
 
 	// Resolve the image ID the tag points to after the pull
-	latestID, err := docker.GetImageID(ctx, cli, imageName)
+	latest, err := cli.ImageInspect(ctx, imageName)
 	if err != nil {
-		notifier.SendError(sanitize(groupKey), fmt.Sprintf("Failed to inspect image %s: %v", sanitize(imageName), err))
 		return fmt.Errorf("failed to inspect image %s: %w", sanitize(imageName), err)
 	}
+	latestID := latest.ID
 
 	// Compare each container's image ID against the latest. Unlike comparing
 	// the tag's digest before/after the pull, this detects outdated containers
@@ -152,9 +197,40 @@ func updateGroup(ctx context.Context, cli *client.Client, groupKey string, conta
 		return nil
 	}
 
-	// Recreate the outdated containers in the group
-	log.Printf("[INFO] Recreating %d container(s)", len(outdated))
+	// A container an earlier group recreated as another container's network
+	// dependent (network_mode: service:) no longer exists under the ID this
+	// cycle's listing holds, and its replacement already runs the new image.
+	// Skip it instead of failing on a stop of a removed container. Its old
+	// image still counts for the cleanup below.
+	var pending []engine.Container
 	for _, c := range outdated {
+		if newID, ok := recreated[c.ID]; ok {
+			log.Printf("[INFO] Container %s already recreated this cycle as %s (network dependent), skipping",
+				sanitize(strings.TrimPrefix(c.Name, "/")), docker.ShortID(newID))
+			continue
+		}
+		pending = append(pending, c)
+	}
+
+	// From here on the group is committed: a shutdown signal or the group
+	// deadline no longer interrupts it. RecreateContainer runs each stop →
+	// create → start on its own committed context; finding the containers
+	// that share a recreated container's network namespace and removing the
+	// old image must survive the signal the same way, or the dependents would
+	// stay cut off and the image would linger. The pull above, where a cycle
+	// spends its time, remains interruptible.
+	ctx, commit := docker.CommitContext(ctx)
+	defer commit()
+
+	// Recreate the outdated containers in the group
+	if len(pending) > 0 {
+		log.Printf("[INFO] Recreating %d container(s)", len(pending))
+	}
+	// Dependents whose recreation failed. Their rollback cannot restart them
+	// (the namespace they point at is gone) and the next cycle lists only
+	// running containers, so the failure must reach the operator.
+	var failedDeps []string
+	for _, c := range pending {
 		containerName := strings.TrimPrefix(c.Name, "/")
 		if containerName == "" {
 			containerName = docker.ShortID(c.ID)
@@ -176,7 +252,6 @@ func updateGroup(ctx context.Context, cli *client.Client, groupKey string, conta
 		log.Printf("[INFO] Recreating container %s", sanitize(containerName))
 		newID, err := docker.RecreateContainer(ctx, cli, c, recreated)
 		if err != nil {
-			notifier.SendError(sanitize(groupKey), fmt.Sprintf("Failed to recreate container %s: %v", sanitize(containerName), err))
 			return fmt.Errorf("failed to recreate container %s: %w", sanitize(containerName), err)
 		}
 		// Track the old->new ID mapping for resolving network_mode references
@@ -198,12 +273,17 @@ func updateGroup(ctx context.Context, cli *client.Client, groupKey string, conta
 			log.Printf("[INFO] Recreating network-dependent container %s", sanitize(depName))
 			depNewID, depRecErr := docker.RecreateContainer(ctx, cli, dep, recreated)
 			if depRecErr != nil {
-				log.Printf("[WARN] Failed to recreate network-dependent container %s: %v", sanitize(depName), depRecErr)
+				log.Printf("[ERROR] Failed to recreate network-dependent container %s: %v", sanitize(depName), depRecErr)
+				failedDeps = append(failedDeps, sanitize(depName))
 				continue
 			}
 			recreated[dep.ID] = depNewID
 			log.Printf("[INFO] Successfully recreated network-dependent %s", sanitize(depName))
 		}
+	}
+
+	if len(failedDeps) > 0 {
+		return fmt.Errorf("updated, but failed to recreate network-dependent container(s) %s; they are stopped", strings.Join(failedDeps, ", "))
 	}
 
 	// Send success notification after all containers in group are recreated
@@ -219,7 +299,7 @@ func updateGroup(ctx context.Context, cli *client.Client, groupKey string, conta
 			oldImages[c.Image] = struct{}{}
 		}
 		for id := range oldImages {
-			if err := docker.RemoveImage(ctx, cli, id); err != nil {
+			if err := cli.ImageRemove(ctx, id); err != nil {
 				log.Printf("[WARN] Failed to remove old image %s: %v", truncateDigest(id), err)
 				continue
 			}
@@ -239,7 +319,7 @@ func updateGroup(ctx context.Context, cli *client.Client, groupKey string, conta
 // If the container is this process (self-update), the function never returns:
 // the ContainerStop kills us, with os.Exit(0) as a fallback. For any other
 // repull instance it returns normally and the caller continues.
-func updateRepullInstance(ctx context.Context, cli *client.Client, c container.InspectResponse, containerName, groupKey, imageName, oldID, latestID string, notifier *notify.Notifier) error {
+func updateRepullInstance(ctx context.Context, cli *engine.Client, c engine.Container, containerName, groupKey, imageName, oldID, latestID string, notifier *notify.Notifier) error {
 	hostname, _ := os.Hostname()
 	self := runningInContainer() && isSelfContainer(c, hostname)
 	if self {
@@ -251,7 +331,6 @@ func updateRepullInstance(ctx context.Context, cli *client.Client, c container.I
 	// Rename current container to allow new container to use the name
 	tempName := containerName + "-old-" + docker.ShortID(c.ID)
 	if err := cli.ContainerRename(ctx, c.ID, tempName); err != nil {
-		notifier.SendError(sanitize(groupKey), "Self-update failed: rename error")
 		return fmt.Errorf("failed to rename container for self-update: %w", err)
 	}
 	log.Printf("[INFO] Renamed %s to %s", sanitize(containerName), sanitize(tempName))
@@ -261,9 +340,10 @@ func updateRepullInstance(ctx context.Context, cli *client.Client, c container.I
 		// Rollback: rename back to original
 		log.Printf("[ERROR] Failed to create new container, rolling back: %v", err)
 		rbCtx, cancel := docker.RollbackContext(ctx)
-		cli.ContainerRename(rbCtx, c.ID, containerName)
+		if rnErr := cli.ContainerRename(rbCtx, c.ID, containerName); rnErr != nil {
+			log.Printf("[WARN] Rollback rename of %s failed; it keeps the name %s: %v", sanitize(containerName), sanitize(tempName), rnErr)
+		}
 		cancel()
-		notifier.SendError(sanitize(groupKey), "Self-update failed: could not start new container")
 		return fmt.Errorf("failed to create new container for self-update: %w", err)
 	}
 
@@ -287,12 +367,11 @@ func updateRepullInstance(ctx context.Context, cli *client.Client, c container.I
 	// update work. Uses a detached context so the stop still goes through if
 	// the update's context has expired.
 	stopCtx, cancel := docker.RollbackContext(ctx)
-	stopOpts := container.StopOptions{}
+	stopTimeout := engine.DefaultStopTimeout
 	if self {
-		stopTimeout := 0
-		stopOpts.Timeout = &stopTimeout
+		stopTimeout = 0
 	}
-	if err := cli.ContainerStop(stopCtx, c.ID, stopOpts); err != nil {
+	if err := cli.ContainerStop(stopCtx, c.ID, stopTimeout); err != nil {
 		log.Printf("[WARN] Failed to stop old container: %v", err)
 	}
 	cancel()
@@ -319,10 +398,7 @@ func truncateDigest(digest string) string {
 // Watchtower uses (com.centurylinklabs.watchtower label). It matches any
 // repull instance — not necessarily the one running this process; use
 // isSelfContainer to check identity.
-func isRepullInstance(c container.InspectResponse) bool {
-	if c.Config == nil || c.Config.Labels == nil {
-		return false
-	}
+func isRepullInstance(c engine.Container) bool {
 	return c.Config.Labels["io.repull.app"] == "true"
 }
 
@@ -344,15 +420,17 @@ func runningInContainer() bool {
 
 // isSelfContainer reports whether the given container is the one this process
 // is running in. Inside a container the hostname defaults to the short
-// container ID; if the user set a custom hostname, fall back to matching it
-// against the container name. Callers must additionally gate on
-// runningInContainer — for a plain host binary the hostname is the machine
-// name, which a container name could collide with.
-func isSelfContainer(c container.InspectResponse, hostname string) bool {
+// (12-character) container ID, so it is prefix-matched against the ID only when
+// it is at least that long: a shorter custom `hostname:` (say "a") would
+// otherwise prefix-match an unrelated container's ID and trigger a bogus
+// self-update. Any hostname also matches by container name. Callers must
+// additionally gate on runningInContainer — for a plain host binary the
+// hostname is the machine name, which a container name could collide with.
+func isSelfContainer(c engine.Container, hostname string) bool {
 	if hostname == "" {
 		return false
 	}
-	if strings.HasPrefix(c.ID, hostname) {
+	if len(hostname) >= 12 && strings.HasPrefix(c.ID, hostname) {
 		return true
 	}
 	return strings.TrimPrefix(c.Name, "/") == hostname

@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/docker/docker/client"
 	"github.com/fanuelsen/repull/internal/docker"
+	"github.com/fanuelsen/repull/internal/engine"
 	"github.com/fanuelsen/repull/internal/notify"
 	"github.com/fanuelsen/repull/internal/updater"
 )
@@ -71,6 +71,20 @@ func envBool(name string) bool {
 func main() {
 	flag.Parse()
 
+	// Flag parsing stops at the first non-flag word and ignores the rest:
+	// "repull once --dry-run" would silently run live.
+	if flag.NArg() > 0 {
+		log.Fatalf("[ERROR] Unexpected argument %q (flags must start with --)", flag.Arg(0))
+	}
+
+	// Go silently falls back to UTC for a TZ it cannot load, which would
+	// shift --schedule by hours on a typo.
+	if tz := os.Getenv("TZ"); tz != "" {
+		if _, err := time.LoadLocation(tz); err != nil {
+			log.Fatalf("[ERROR] Invalid TZ %q: unknown time zone", tz)
+		}
+	}
+
 	// Validate: interval and schedule are mutually exclusive
 	if *interval > 0 && *schedule != "" {
 		log.Fatal("[ERROR] Cannot use --interval and --schedule together")
@@ -100,10 +114,11 @@ func main() {
 	log.Printf("[INFO] Repull %s starting...", version)
 
 	// Cancel the root context on SIGTERM/SIGINT (docker stop, Ctrl+C) so an
-	// in-flight cycle stops between groups and rollback paths (which run on
-	// detached contexts) can finish, instead of the process dying mid-update —
-	// possibly between "old container stopped and renamed" and "new container
-	// started", which would leave the service down.
+	// in-flight cycle aborts its pull and stops between groups. A recreation
+	// already under way finishes on its own committed context instead of the
+	// process bailing out between "old container stopped" and "new container
+	// started", which would leave the service down (the daemon completes a
+	// stop even when the request is abandoned).
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 
@@ -124,7 +139,7 @@ func main() {
 	// Remove containers left behind by a previous self-update.
 	if !*dryRun {
 		cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 30*time.Second)
-		removed, cleanupErr := docker.CleanupSelfUpdateLeftovers(cleanupCtx, cli)
+		removed, cleanupErr := docker.CleanupSelfUpdateLeftovers(cleanupCtx, cli, *cleanup)
 		cleanupCancel()
 		if cleanupErr != nil {
 			log.Printf("[WARN] Failed to clean up self-update leftovers: %v", cleanupErr)
@@ -166,7 +181,7 @@ func main() {
 }
 
 // runOnce performs a single update check and execution.
-func runOnce(ctx context.Context, cli *client.Client, notifier *notify.Notifier) error {
+func runOnce(ctx context.Context, cli *engine.Client, notifier *notify.Notifier) error {
 	// Listing and inspecting containers is fast; a short deadline prevents a
 	// stalled Docker daemon from blocking the loop indefinitely. The update
 	// work itself is bounded per group inside UpdateGroups, so one slow group
@@ -207,7 +222,7 @@ func runOnce(ctx context.Context, cli *client.Client, notifier *notify.Notifier)
 
 // runLoop runs the update check in a loop at the specified interval until the
 // context is canceled.
-func runLoop(ctx context.Context, cli *client.Client, notifier *notify.Notifier) {
+func runLoop(ctx context.Context, cli *engine.Client, notifier *notify.Notifier) {
 	ticker := time.NewTicker(time.Duration(*interval) * time.Second)
 	defer ticker.Stop()
 
@@ -235,7 +250,7 @@ func runLoop(ctx context.Context, cli *client.Client, notifier *notify.Notifier)
 
 // runSchedule runs the update check daily at targetTime's wall-clock time
 // until the context is canceled.
-func runSchedule(ctx context.Context, cli *client.Client, notifier *notify.Notifier, targetTime time.Time) {
+func runSchedule(ctx context.Context, cli *engine.Client, notifier *notify.Notifier, targetTime time.Time) {
 	for {
 		// Calculate time until next occurrence
 		next := nextOccurrence(targetTime, time.Now())

@@ -75,3 +75,33 @@ func TestDiscordResponseStatusLogging(t *testing.T) {
 		})
 	}
 }
+
+// The message keeps its own line breaks, values are sanitized, and error text
+// is sent as inline code so a link echoed from a registry is not clickable.
+func TestDiscordMessageFormat(t *testing.T) {
+	previousClient := httpClient
+	t.Cleanup(func() { httpClient = previousClient })
+	var body string
+	httpClient = &http.Client{Transport: notificationTransport(func(r *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(r.Body)
+		body = string(b)
+		return &http.Response{StatusCode: http.StatusNoContent, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+	})}
+	n, err := NewDiscordNotifier("https://discord.com/api/webhooks/123/FAKE_WEBHOOK_SECRET")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n.SendError("app\nx", "pull failed: [fix it](https://evil.example) `")
+	want := `"content":"❌ Failed to update ` + "`app·x`" + `\nError: ` + "`pull failed: [fix it](https://evil.example) '`" + `"`
+	if !strings.Contains(body, want) {
+		t.Errorf("body = %s\nwant it to contain %s", body, want)
+	}
+
+	// Service names come from compose labels, which an image can set.
+	n.SendUpdate("[fix](https://evil.example)", "img:1", "a", "b")
+	want = `"content":"✅ Updated ` + "`[fix](https://evil.example)`" + `\nImage: ` + "`img:1`" + `\na → b"`
+	if !strings.Contains(body, want) {
+		t.Errorf("body = %s\nwant it to contain %s", body, want)
+	}
+}

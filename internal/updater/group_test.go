@@ -3,30 +3,28 @@ package updater
 import (
 	"testing"
 
-	"github.com/docker/docker/api/types/container"
+	"github.com/fanuelsen/repull/internal/engine"
 )
 
 func TestGroupByComposeService(t *testing.T) {
 	tests := []struct {
 		name       string
-		containers []container.InspectResponse
+		containers []engine.Container
 		wantGroups int
 		wantKeys   []string
 	}{
 		{
 			name:       "empty list",
-			containers: []container.InspectResponse{},
+			containers: []engine.Container{},
 			wantGroups: 0,
 			wantKeys:   []string{},
 		},
 		{
 			name: "compose containers same service",
-			containers: []container.InspectResponse{
+			containers: []engine.Container{
 				{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: "abc123",
-					},
-					Config: &container.Config{
+					ID: "abc123",
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{
 							ComposeProjectLabel: "myapp",
 							ComposeServiceLabel: "web",
@@ -34,10 +32,8 @@ func TestGroupByComposeService(t *testing.T) {
 					},
 				},
 				{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: "def456",
-					},
-					Config: &container.Config{
+					ID: "def456",
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{
 							ComposeProjectLabel: "myapp",
 							ComposeServiceLabel: "web",
@@ -50,12 +46,10 @@ func TestGroupByComposeService(t *testing.T) {
 		},
 		{
 			name: "compose containers different services",
-			containers: []container.InspectResponse{
+			containers: []engine.Container{
 				{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: "abc123",
-					},
-					Config: &container.Config{
+					ID: "abc123",
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{
 							ComposeProjectLabel: "myapp",
 							ComposeServiceLabel: "web",
@@ -63,10 +57,8 @@ func TestGroupByComposeService(t *testing.T) {
 					},
 				},
 				{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: "def456",
-					},
-					Config: &container.Config{
+					ID: "def456",
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{
 							ComposeProjectLabel: "myapp",
 							ComposeServiceLabel: "db",
@@ -79,20 +71,16 @@ func TestGroupByComposeService(t *testing.T) {
 		},
 		{
 			name: "standalone containers",
-			containers: []container.InspectResponse{
+			containers: []engine.Container{
 				{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: "abc123",
-					},
-					Config: &container.Config{
+					ID: "abc123",
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{},
 					},
 				},
 				{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: "def456",
-					},
-					Config: &container.Config{
+					ID: "def456",
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{},
 					},
 				},
@@ -102,12 +90,10 @@ func TestGroupByComposeService(t *testing.T) {
 		},
 		{
 			name: "mixed compose and standalone",
-			containers: []container.InspectResponse{
+			containers: []engine.Container{
 				{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: "abc123",
-					},
-					Config: &container.Config{
+					ID: "abc123",
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{
 							ComposeProjectLabel: "myapp",
 							ComposeServiceLabel: "web",
@@ -115,10 +101,8 @@ func TestGroupByComposeService(t *testing.T) {
 					},
 				},
 				{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: "def456",
-					},
-					Config: &container.Config{
+					ID: "def456",
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{},
 					},
 				},
@@ -127,13 +111,11 @@ func TestGroupByComposeService(t *testing.T) {
 			wantKeys:   []string{"myapp:web", "standalone:def456"},
 		},
 		{
-			name: "nil config",
-			containers: []container.InspectResponse{
+			name: "empty config",
+			containers: []engine.Container{
 				{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: "abc123",
-					},
-					Config: nil,
+					ID:     "abc123",
+					Config: engine.ContainerConfig{},
 				},
 			},
 			wantGroups: 1,
@@ -141,22 +123,18 @@ func TestGroupByComposeService(t *testing.T) {
 		},
 		{
 			name: "partial compose labels",
-			containers: []container.InspectResponse{
+			containers: []engine.Container{
 				{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: "abc123",
-					},
-					Config: &container.Config{
+					ID: "abc123",
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{
 							ComposeProjectLabel: "myapp",
 						},
 					},
 				},
 				{
-					ContainerJSONBase: &container.ContainerJSONBase{
-						ID: "def456",
-					},
-					Config: &container.Config{
+					ID: "def456",
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{
 							ComposeServiceLabel: "web",
 						},
@@ -188,16 +166,14 @@ func TestGroupByComposeService(t *testing.T) {
 func TestGetGroupKey(t *testing.T) {
 	tests := []struct {
 		name      string
-		container container.InspectResponse
+		container engine.Container
 		want      string
 	}{
 		{
 			name: "compose container",
-			container: container.InspectResponse{
-				ContainerJSONBase: &container.ContainerJSONBase{
-					ID: "abc123",
-				},
-				Config: &container.Config{
+			container: engine.Container{
+				ID: "abc123",
+				Config: engine.ContainerConfig{
 					Labels: map[string]string{
 						ComposeProjectLabel: "myapp",
 						ComposeServiceLabel: "web",
@@ -208,33 +184,27 @@ func TestGetGroupKey(t *testing.T) {
 		},
 		{
 			name: "standalone container",
-			container: container.InspectResponse{
-				ContainerJSONBase: &container.ContainerJSONBase{
-					ID: "abc123",
-				},
-				Config: &container.Config{
+			container: engine.Container{
+				ID: "abc123",
+				Config: engine.ContainerConfig{
 					Labels: map[string]string{},
 				},
 			},
 			want: "standalone:abc123",
 		},
 		{
-			name: "nil config",
-			container: container.InspectResponse{
-				ContainerJSONBase: &container.ContainerJSONBase{
-					ID: "abc123",
-				},
-				Config: nil,
+			name: "empty config",
+			container: engine.Container{
+				ID:     "abc123",
+				Config: engine.ContainerConfig{},
 			},
 			want: "standalone:abc123",
 		},
 		{
 			name: "empty project",
-			container: container.InspectResponse{
-				ContainerJSONBase: &container.ContainerJSONBase{
-					ID: "abc123",
-				},
-				Config: &container.Config{
+			container: engine.Container{
+				ID: "abc123",
+				Config: engine.ContainerConfig{
 					Labels: map[string]string{
 						ComposeProjectLabel: "",
 						ComposeServiceLabel: "web",
@@ -250,6 +220,28 @@ func TestGetGroupKey(t *testing.T) {
 			got := getGroupKey(tt.container)
 			if got != tt.want {
 				t.Errorf("getGroupKey() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGroupLabel(t *testing.T) {
+	const id = "37cce809a891bf124e7f09bc1f5a6ad2dbd1a367cc6d8df96edf2c914591e7cb"
+	tests := []struct {
+		name       string
+		key        string
+		containers []engine.Container
+		want       string
+	}{
+		{"standalone shows the container name", "standalone:" + id, []engine.Container{{ID: id, Name: "/rt-app"}}, "standalone:rt-app"},
+		{"standalone without a name keeps the key", "standalone:" + id, []engine.Container{{ID: id}}, "standalone:" + id},
+		{"compose key is unchanged", "myapp:web", []engine.Container{{ID: id, Name: "/myapp-web-1"}}, "myapp:web"},
+		{"compose project called standalone is unchanged", "standalone:web", []engine.Container{{ID: id, Name: "/x"}}, "standalone:web"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := groupLabel(tt.key, tt.containers); got != tt.want {
+				t.Errorf("groupLabel() = %q, want %q", got, tt.want)
 			}
 		})
 	}

@@ -21,13 +21,14 @@ jobs:
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
+          cache: false  # no third-party modules, nothing to cache
 
       - name: Run tests
         run: go test -v ./...
 
       - name: Build binary
         run: |
-          go build -ldflags="-s -w -X main.version=${{ github.ref_name }}" -trimpath -o repull ./cmd/repull
+          CGO_ENABLED=0 go build -tags timetzdata -trimpath -buildvcs=false -ldflags="-s -w -X main.version=${{ github.ref_name }}" -o repull ./cmd/repull
           chmod +x repull
           ls -lh repull
 

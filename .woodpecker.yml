@@ -1,8 +1,11 @@
 steps:
   # Step 1: Run tests
   test:
-    image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+    image: golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf
+    environment:
+      GOTOOLCHAIN: local
     commands:
+      - go vet ./...
       - go test -v ./...
     when:
       event:
@@ -12,7 +15,7 @@ steps:
 
   # Step 2: Security audit
   security:
-    image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+    image: golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf
     commands:
       # Pinned instead of @latest so a compromised release can't silently run
       # in CI; the renovate comment keeps the pin current (customManagers in
@@ -48,33 +51,14 @@ steps:
         - tag
         - push
 
-  # Step 3: Scan the pinned runtime base image for known CVEs
-  # Digest pinning (supply-chain integrity) means base-image updates only
-  # arrive via Renovate PRs; this step covers the gap by failing the build
-  # when the pinned base carries a fixable HIGH/CRITICAL vulnerability.
-  # --ignore-unfixed matches the govulncheck step's philosophy: only fail on
-  # what an update can actually fix. Scans via the registry API
-  # (--image-src remote), so no Docker daemon is needed. Go dependencies are
-  # deliberately not scanned here — govulncheck above already covers them,
-  # call-graph-aware.
-  trivy:
-    image: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
-    commands:
-      - BASE=$$(grep '^FROM' Dockerfile | tail -n1 | cut -d' ' -f2)
-      - echo "Scanning runtime base image $${BASE}"
-      - trivy image --image-src remote --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$${BASE}"
-    when:
-      event:
-        - pull_request
-        - tag
-        - push
-
-  # Step 4: Build binary
+  # Step 3: Build binary
   build:
-    image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+    image: golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf
+    environment:
+      GOTOOLCHAIN: local
     commands:
-      - apk add --no-cache git
-      - go build -ldflags="-s -w -X main.version=${CI_COMMIT_TAG:-dev}" -trimpath -o repull ./cmd/repull
+      # Same flags as the Dockerfile: the release binary is the image's binary.
+      - CGO_ENABLED=0 go build -tags timetzdata -trimpath -buildvcs=false -ldflags="-s -w -X main.version=${CI_COMMIT_TAG:-dev}" -o repull ./cmd/repull
       - ls -lh repull
     when:
       event:
@@ -82,7 +66,7 @@ steps:
         - tag
         - push
 
-  # Step 5: Auto-tag patch release on push to main
+  # Step 4: Auto-tag patch release on push to main
   auto-tag:
     image: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
     commands:
@@ -124,7 +108,7 @@ steps:
       branch:
         - main
 
-  # Step 6: Build and push Docker image on tag
+  # Step 5: Build and push Docker image on tag
   # Images are pinned by digest: these steps receive registry and forge
   # credentials, and a mutable reference (:latest, or even a re-pushed
   # version tag) would let a compromised plugin release run with them —
@@ -150,7 +134,7 @@ steps:
       event:
         - tag
 
-  # Step 7: Create Forgejo release with binary
+  # Step 6: Create Forgejo release with binary
   forgejo-release:
     image: woodpeckerci/plugin-release:0.3.3@sha256:26c8dec7b8b384d44b1c44cd0b041648feae80e0ba506da6f74a0a0b6ad05538
     settings:

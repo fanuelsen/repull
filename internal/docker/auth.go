@@ -9,9 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-
-	"github.com/distribution/reference"
-	"github.com/docker/docker/api/types/registry"
 )
 
 // dockerConfig models the subset of Docker's config.json we need.
@@ -38,21 +35,21 @@ var plaintextWarn sync.Once
 // warnIfPlaintextTransport logs once when registry credentials are about to
 // be sent over an unencrypted Docker connection. The credentials ride in the
 // X-Registry-Auth header of every pull request; on a tcp:// host without TLS
-// they cross the network in cleartext. The SDK only enables TLS for tcp://
-// when DOCKER_CERT_PATH is set (client.FromEnv); unix://, npipe:// and ssh://
-// transports never leave the machine unencrypted.
+// they cross the network in cleartext. The engine client only enables TLS
+// for tcp:// when DOCKER_CERT_PATH is set; a unix:// socket never leaves the
+// machine. No other DOCKER_HOST scheme is accepted.
 func warnIfPlaintextTransport() {
 	host := os.Getenv("DOCKER_HOST")
 	if strings.HasPrefix(host, "tcp://") && os.Getenv("DOCKER_CERT_PATH") == "" {
 		plaintextWarn.Do(func() {
-			log.Printf("[WARN] Registry credentials will be sent unencrypted over %s — fine on an internal Docker network (e.g. a socket proxy), but for a remote daemon use TLS (DOCKER_CERT_PATH) or an ssh:// host", host)
+			log.Printf("[WARN] Registry credentials will be sent unencrypted over %s — fine on an internal Docker network, but for a remote daemon use TLS (DOCKER_CERT_PATH)", host)
 		})
 	}
 }
 
 // RegistryAuthFor returns encoded credentials for the registry hosting
-// imageName, suitable for image.PullOptions.RegistryAuth. Returns "" when no
-// credentials are configured, which is fine for public images.
+// imageName, the value of the X-Registry-Auth header on an image pull. Returns
+// "" when no credentials are configured, which is fine for public images.
 //
 // The Docker daemon does not store registry credentials: `docker login`
 // saves them client-side in config.json, and every API client must send
@@ -60,13 +57,13 @@ func warnIfPlaintextTransport() {
 // $DOCKER_CONFIG/config.json, falling back to ~/.docker/config.json.
 //
 // Only inline base64 "auth" (or username/password) entries are supported.
-// Credential helpers (credsStore/credHelpers) would require the docker/cli
-// dependency and are deliberately not supported.
+// Credential helpers (credsStore/credHelpers) mean running an external
+// program to obtain the secret and are deliberately not supported.
 func RegistryAuthFor(imageName string) string {
-	domain, err := registryDomain(imageName)
-	if err != nil {
+	if imageName == "" {
 		return ""
 	}
+	domain := registryDomain(imageName)
 
 	cfg, err := loadDockerConfig()
 	if err != nil {
@@ -87,7 +84,7 @@ func RegistryAuthFor(imageName string) string {
 		return ""
 	}
 
-	auth := registry.AuthConfig{
+	auth := authConfig{
 		ServerAddress: domain,
 		Username:      entry.Username,
 		Password:      entry.Password,
@@ -107,24 +104,46 @@ func RegistryAuthFor(imageName string) string {
 		return ""
 	}
 
-	encoded, err := registry.EncodeAuthConfig(auth)
-	if err != nil {
-		log.Printf("[WARN] Failed to encode registry credentials for %s: %v", domain, err)
-		return ""
-	}
-
 	warnIfPlaintextTransport()
-	return encoded
+	return encodeAuth(auth)
 }
 
-// registryDomain extracts the registry host from an image reference.
-// Bare names like "nginx" or "library/nginx" normalize to "docker.io".
-func registryDomain(imageName string) (string, error) {
-	named, err := reference.ParseNormalizedNamed(imageName)
-	if err != nil {
-		return "", err
+// registryDomain returns the registry host of an image reference, following
+// the distribution/reference rule. A name without '/' is on docker.io.
+// Otherwise the first path segment is the registry if it is "localhost",
+// contains '.' or ':', or is not all-lowercase; "index.docker.io" maps to
+// docker.io; any other first segment is a Docker Hub namespace (docker.io).
+// A tag or digest never affects the result.
+func registryDomain(imageName string) string {
+	first, _, found := strings.Cut(imageName, "/")
+	if !found {
+		return "docker.io"
 	}
-	return reference.Domain(named), nil
+	switch {
+	case first == "index.docker.io":
+		return "docker.io"
+	case first == "localhost",
+		strings.ContainsAny(first, ".:"),
+		strings.ToLower(first) != first:
+		return first
+	}
+	return "docker.io"
+}
+
+// authConfig is the X-Registry-Auth payload the Docker Engine API expects.
+type authConfig struct {
+	Username      string `json:"username,omitempty"`
+	Password      string `json:"password,omitempty"`
+	IdentityToken string `json:"identitytoken,omitempty"`
+	ServerAddress string `json:"serveraddress,omitempty"`
+}
+
+// encodeAuth returns the base64url-encoded JSON form of a, the format of the
+// X-Registry-Auth header.
+func encodeAuth(a authConfig) string {
+	// Marshalling a struct of plain strings cannot fail.
+	raw, _ := json.Marshal(a)
+	return base64.URLEncoding.EncodeToString(raw)
 }
 
 // loadDockerConfig reads $DOCKER_CONFIG/config.json, falling back to

@@ -59,7 +59,14 @@ func (n *Notifier) SendUpdate(service, image, oldDigest, newDigest string) {
 	}
 
 	n.send(fmt.Sprintf("✅ Updated %s\nImage: %s\n%s → %s",
-		service, image, oldDigest, newDigest))
+		code(service), code(image), sanitize.String(oldDigest), sanitize.String(newDigest)))
+}
+
+// code renders s as Discord inline code, which is shown literally: a name
+// taken from a label or text echoed from a registry cannot show up as a
+// clickable link. A backtick would end the code span.
+func code(s string) string {
+	return "`" + strings.ReplaceAll(sanitize.String(s), "`", "'") + "`"
 }
 
 // SendError sends a notification about an update failure.
@@ -82,16 +89,17 @@ func (n *Notifier) SendError(service, errorMsg string) {
 		errorMsg = errorMsg[:cut] + "..."
 	}
 
-	n.send(fmt.Sprintf("❌ Failed to update %s\nError: %s", service, errorMsg))
+	n.send(fmt.Sprintf("❌ Failed to update %s\nError: %s", code(service), code(errorMsg)))
 }
 
 // send performs the HTTP POST to the Discord webhook, logging any failure.
-// Content is sanitized here at the sink so no caller can forget it — error
-// text in particular can echo registry-controlled response bodies.
+// SendUpdate and SendError sanitize every value they are given — error text
+// in particular can echo registry-controlled response bodies — and not the
+// finished message, whose own line breaks must survive.
 func (n *Notifier) send(content string) {
 	// Marshalling a struct of strings and a string slice cannot fail.
 	data, _ := json.Marshal(webhookMessage{
-		Content:         sanitize.String(content),
+		Content:         content,
 		AllowedMentions: allowedMentions{Parse: []string{}},
 	})
 

@@ -3,30 +3,30 @@ package updater
 import (
 	"testing"
 
-	"github.com/docker/docker/api/types/container"
+	"github.com/fanuelsen/repull/internal/engine"
 )
 
 func TestFilterOptedInContainers(t *testing.T) {
 	tests := []struct {
 		name       string
-		containers []container.InspectResponse
+		containers []engine.Container
 		want       int
 	}{
 		{
 			name:       "empty list",
-			containers: []container.InspectResponse{},
+			containers: []engine.Container{},
 			want:       0,
 		},
 		{
 			name: "all opted in",
-			containers: []container.InspectResponse{
+			containers: []engine.Container{
 				{
-					Config: &container.Config{
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{EnableLabel: "true"},
 					},
 				},
 				{
-					Config: &container.Config{
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{EnableLabel: "true"},
 					},
 				},
@@ -35,14 +35,14 @@ func TestFilterOptedInContainers(t *testing.T) {
 		},
 		{
 			name: "none opted in",
-			containers: []container.InspectResponse{
+			containers: []engine.Container{
 				{
-					Config: &container.Config{
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{"other": "label"},
 					},
 				},
 				{
-					Config: &container.Config{
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{},
 					},
 				},
@@ -51,19 +51,19 @@ func TestFilterOptedInContainers(t *testing.T) {
 		},
 		{
 			name: "mixed",
-			containers: []container.InspectResponse{
+			containers: []engine.Container{
 				{
-					Config: &container.Config{
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{EnableLabel: "true"},
 					},
 				},
 				{
-					Config: &container.Config{
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{EnableLabel: "false"},
 					},
 				},
 				{
-					Config: &container.Config{
+					Config: engine.ContainerConfig{
 						Labels: map[string]string{"other": "label"},
 					},
 				},
@@ -71,19 +71,19 @@ func TestFilterOptedInContainers(t *testing.T) {
 			want: 1,
 		},
 		{
-			name: "nil config",
-			containers: []container.InspectResponse{
+			name: "empty config",
+			containers: []engine.Container{
 				{
-					Config: nil,
+					Config: engine.ContainerConfig{},
 				},
 			},
 			want: 0,
 		},
 		{
 			name: "nil labels",
-			containers: []container.InspectResponse{
+			containers: []engine.Container{
 				{
-					Config: &container.Config{
+					Config: engine.ContainerConfig{
 						Labels: nil,
 					},
 				},
@@ -107,35 +107,35 @@ func TestFilterOutdatedContainers(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		containers []container.InspectResponse
+		containers []engine.Container
 		want       int
 	}{
 		{
 			name:       "empty list",
-			containers: []container.InspectResponse{},
+			containers: []engine.Container{},
 			want:       0,
 		},
 		{
 			name: "all outdated",
-			containers: []container.InspectResponse{
-				{ContainerJSONBase: &container.ContainerJSONBase{ID: "c1", Image: "sha256:old111"}},
-				{ContainerJSONBase: &container.ContainerJSONBase{ID: "c2", Image: "sha256:old222"}},
+			containers: []engine.Container{
+				{ID: "c1", Image: "sha256:old111"},
+				{ID: "c2", Image: "sha256:old222"},
 			},
 			want: 2,
 		},
 		{
 			name: "all up to date",
-			containers: []container.InspectResponse{
-				{ContainerJSONBase: &container.ContainerJSONBase{ID: "c1", Image: latestID}},
-				{ContainerJSONBase: &container.ContainerJSONBase{ID: "c2", Image: latestID}},
+			containers: []engine.Container{
+				{ID: "c1", Image: latestID},
+				{ID: "c2", Image: latestID},
 			},
 			want: 0,
 		},
 		{
 			name: "mixed",
-			containers: []container.InspectResponse{
-				{ContainerJSONBase: &container.ContainerJSONBase{ID: "c1", Image: latestID}},
-				{ContainerJSONBase: &container.ContainerJSONBase{ID: "c2", Image: "sha256:old111"}},
+			containers: []engine.Container{
+				{ID: "c1", Image: latestID},
+				{ID: "c2", Image: "sha256:old111"},
 			},
 			want: 1,
 		},

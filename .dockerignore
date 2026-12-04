@@ -1,0 +1,8 @@
+.git
+*.md
+assets/
+.woodpecker.yml
+renovate.json
+.claude/
+*.zip
+.superpowers/

@@ -2,11 +2,10 @@ package docker
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/docker/docker/api/types/registry"
 )
 
 func TestRegistryDomain(t *testing.T) {
@@ -21,14 +20,13 @@ func TestRegistryDomain(t *testing.T) {
 		{"ghcr.io/fanuelsen/repull:latest", "ghcr.io"},
 		{"registry.example.com:5000/team/app", "registry.example.com:5000"},
 		{"localhost:5000/app", "localhost:5000"},
+		{"index.docker.io/library/nginx", "docker.io"},
+		{"Example.com/app", "Example.com"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.image, func(t *testing.T) {
-			got, err := registryDomain(tt.image)
-			if err != nil {
-				t.Fatalf("registryDomain(%q) error: %v", tt.image, err)
-			}
+			got := registryDomain(tt.image)
 			if got != tt.want {
 				t.Errorf("registryDomain(%q) = %q, want %q", tt.image, got, tt.want)
 			}
@@ -47,14 +45,18 @@ func writeDockerConfig(t *testing.T, content string) {
 	t.Setenv("DOCKER_CONFIG", dir)
 }
 
-// decodeForTest decodes the RegistryAuth string back into an AuthConfig.
-func decodeForTest(t *testing.T, encoded string) registry.AuthConfig {
+// decodeForTest decodes the RegistryAuth string back into an authConfig.
+func decodeForTest(t *testing.T, encoded string) authConfig {
 	t.Helper()
-	auth, err := registry.DecodeAuthConfig(encoded)
+	raw, err := base64.URLEncoding.DecodeString(encoded)
 	if err != nil {
 		t.Fatalf("failed to decode auth: %v", err)
 	}
-	return *auth
+	var auth authConfig
+	if err := json.Unmarshal(raw, &auth); err != nil {
+		t.Fatalf("failed to unmarshal auth: %v", err)
+	}
+	return auth
 }
 
 func TestRegistryAuthFor(t *testing.T) {

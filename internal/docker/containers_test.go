@@ -1,65 +1,120 @@
 package docker
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"reflect"
+	"strings"
 	"testing"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/go-connections/nat"
+	"github.com/fanuelsen/repull/internal/engine"
 )
 
-// TestRecreatePortConfigDropsPortsForContainerNetns verifies that a container
-// sharing another container's network namespace (network_mode: container:/
-// service:) gets no exposed/published ports, even though its inspect response
-// still reports the image's EXPOSE. Copying those would make the daemon reject
-// the create with "conflicting options: port exposing and the container type
-// network mode".
-func TestRecreatePortConfigDropsPortsForContainerNetns(t *testing.T) {
-	cfg := &container.Config{
-		ExposedPorts: nat.PortSet{"8989/tcp": struct{}{}},
-	}
-	host := &container.HostConfig{
-		NetworkMode:     "container:abc123",
-		PublishAllPorts: true,
-		PortBindings:    nat.PortMap{"8989/tcp": []nat.PortBinding{{HostPort: "8989"}}},
-	}
+// fakeTransport serves canned Docker API responses without a daemon. Like
+// http.Transport, it refuses a request whose context is already done.
+type fakeTransport func(*http.Request) (*http.Response, error)
 
-	exposed, bindings, publishAll := recreatePortConfig(cfg, host)
+func (f fakeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	return f(r)
+}
 
-	if len(exposed) != 0 {
-		t.Errorf("exposed = %v, want empty for container netns", exposed)
-	}
-	if len(bindings) != 0 {
-		t.Errorf("bindings = %v, want empty for container netns", bindings)
-	}
-	if publishAll {
-		t.Errorf("publishAll = true, want false for container netns")
+func jsonResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
 	}
 }
 
-// TestRecreatePortConfigKeepsPortsForBridge verifies that normal (bridge)
-// containers still carry their exposed and published ports, including
-// image/compose "expose:" entries that have no host binding.
-func TestRecreatePortConfigKeepsPortsForBridge(t *testing.T) {
-	cfg := &container.Config{
-		ExposedPorts: nat.PortSet{"443/tcp": struct{}{}, "8080/tcp": struct{}{}},
+func assertFilters(t *testing.T, r *http.Request, want map[string][]string) {
+	t.Helper()
+	var got map[string][]string
+	if err := json.Unmarshal([]byte(r.URL.Query().Get("filters")), &got); err != nil {
+		t.Errorf("decode filters %q: %v", r.URL.Query().Get("filters"), err)
+		return
 	}
-	host := &container.HostConfig{
-		NetworkMode:     "bridge",
-		PublishAllPorts: true,
-		PortBindings:    nat.PortMap{"443/tcp": []nat.PortBinding{{HostPort: "443"}}},
+	for k, v := range want {
+		if !reflect.DeepEqual(got[k], v) {
+			t.Errorf("filters[%q] = %v, want %v", k, got[k], v)
+		}
 	}
+}
 
-	exposed, bindings, publishAll := recreatePortConfig(cfg, host)
+func TestListRunningContainersSkipsInspectFailures(t *testing.T) {
+	rt := fakeTransport(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/json"):
+			assertFilters(t, r, map[string][]string{"status": {"running"}})
+			return jsonResponse(200, `[{"Id":"a"},{"Id":"b"}]`), nil
+		case strings.HasSuffix(r.URL.Path, "/containers/a/json"):
+			return jsonResponse(200, `{"Id":"a","Name":"/a"}`), nil
+		case strings.HasSuffix(r.URL.Path, "/containers/b/json"):
+			return jsonResponse(500, `{"message":"boom"}`), nil
+		}
+		t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		return jsonResponse(404, `{"message":"no"}`), nil
+	})
+	cli, err := engine.New("http://docker.invalid", rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ListRunningContainers(context.Background(), cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != "a" {
+		t.Fatalf("got %+v, want exactly container a", got)
+	}
+}
 
-	if _, ok := exposed["8080/tcp"]; !ok {
-		t.Errorf("exposed missing image-exposed 8080/tcp: %v", exposed)
+func TestCleanupSelfUpdateLeftoversSkipsSelfAndNonLeftovers(t *testing.T) {
+	leftoverID := "abcdef123456" + strings.Repeat("0", 52)
+	otherID := strings.Repeat("f", 64)
+	var deleted []string
+	deletedImage := false
+	rt := fakeTransport(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/containers/json"):
+			assertFilters(t, r, map[string][]string{"label": {"io.repull.app=true"}})
+			if r.URL.Query().Get("all") != "1" {
+				t.Errorf("all = %q, want 1", r.URL.Query().Get("all"))
+			}
+			return jsonResponse(200, `[{"Id":"`+leftoverID+`","Names":["/repull-old-abcdef123456"],"ImageID":"sha256:oldrepull"},{"Id":"`+otherID+`","Names":["/repull"]}]`), nil
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/containers/"):
+			if r.URL.Query().Get("force") != "1" {
+				t.Errorf("force = %q, want 1", r.URL.Query().Get("force"))
+			}
+			deleted = append(deleted, r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:])
+			return &http.Response{StatusCode: 204, Body: io.NopCloser(strings.NewReader(""))}, nil
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/images/sha256:oldrepull"):
+			deletedImage = true
+			return jsonResponse(200, `[]`), nil
+		}
+		t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		return jsonResponse(404, `{"message":"no"}`), nil
+	})
+	cli, err := engine.New("http://docker.invalid", rt)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := bindings["443/tcp"]; !ok {
-		t.Errorf("bindings missing published 443/tcp: %v", bindings)
+	removed, err := CleanupSelfUpdateLeftovers(context.Background(), cli, true)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !publishAll {
-		t.Errorf("publishAll = false, want true for bridge")
+	if !reflect.DeepEqual(deleted, []string{leftoverID}) {
+		t.Errorf("deleted = %v, want [%s]", deleted, leftoverID)
+	}
+	if !reflect.DeepEqual(removed, []string{"repull-old-abcdef123456"}) {
+		t.Errorf("removed = %v", removed)
+	}
+	if !deletedImage {
+		t.Error("leftover's image not removed")
 	}
 }
 
@@ -189,54 +244,307 @@ func TestContainerOnlyEnv(t *testing.T) {
 	}
 }
 
-func TestSanitizeEndpoint(t *testing.T) {
-	oldContainerID := "abcdef123456789012345678901234567890"
-	oldShort := ShortID(oldContainerID)
+// inspectFixture decodes an inspect JSON document the way
+// engine.ContainerInspect does: typed fields plus Raw with json.Number.
+func inspectFixture(t *testing.T, js string) engine.Container {
+	t.Helper()
+	var c engine.Container
+	if err := json.Unmarshal([]byte(js), &c); err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(strings.NewReader(js))
+	dec.UseNumber()
+	if err := dec.Decode(&c.Raw); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
 
-	t.Run("nil endpoint", func(t *testing.T) {
-		if got := sanitizeEndpoint(nil, oldContainerID); got != nil {
-			t.Errorf("sanitizeEndpoint(nil) = %v, want nil", got)
-		}
-	})
+func TestApplyPortConfigDropsPortsForContainerNetns(t *testing.T) {
+	cfg := map[string]any{"ExposedPorts": map[string]any{"8989/tcp": map[string]any{}}}
+	host := map[string]any{
+		"NetworkMode":     "container:abc",
+		"PublishAllPorts": true,
+		"PortBindings":    map[string]any{"8989/tcp": []any{map[string]any{"HostPort": "8989"}}},
+	}
+	applyPortConfig(cfg, host)
+	if _, ok := cfg["ExposedPorts"]; ok {
+		t.Errorf("ExposedPorts kept: %v", cfg["ExposedPorts"])
+	}
+	if _, ok := host["PortBindings"]; ok {
+		t.Errorf("PortBindings kept: %v", host["PortBindings"])
+	}
+	if host["PublishAllPorts"] != false {
+		t.Errorf("PublishAllPorts = %v, want false", host["PublishAllPorts"])
+	}
+}
 
-	t.Run("keeps user config, drops runtime state", func(t *testing.T) {
-		old := &network.EndpointSettings{
-			IPAMConfig: &network.EndpointIPAMConfig{IPv4Address: "172.20.0.5"},
-			Links:      []string{"db:db"},
-			DriverOpts: map[string]string{"opt": "val"},
-			Aliases:    []string{"web", oldShort},
-			// Runtime state that must not be copied
-			EndpointID: "ep-runtime-id",
-			NetworkID:  "net-runtime-id",
-			IPAddress:  "172.20.0.5",
-			Gateway:    "172.20.0.1",
-			MacAddress: "02:42:ac:14:00:05",
+func TestApplyPortConfigKeepsPortsForBridge(t *testing.T) {
+	bindings := map[string]any{"443/tcp": []any{map[string]any{"HostPort": "443"}}}
+	cfg := map[string]any{"ExposedPorts": map[string]any{"8080/tcp": map[string]any{}}}
+	host := map[string]any{"NetworkMode": "bridge", "PublishAllPorts": true, "PortBindings": bindings}
+	applyPortConfig(cfg, host)
+	exposed, _ := cfg["ExposedPorts"].(map[string]any)
+	for _, p := range []string{"443/tcp", "8080/tcp"} {
+		if _, ok := exposed[p]; !ok {
+			t.Errorf("ExposedPorts lacks %s: %v", p, exposed)
 		}
+	}
+	if !reflect.DeepEqual(host["PortBindings"], bindings) {
+		t.Errorf("PortBindings = %v, want %v", host["PortBindings"], bindings)
+	}
+	if host["PublishAllPorts"] != true {
+		t.Errorf("PublishAllPorts = %v, want true", host["PublishAllPorts"])
+	}
+}
 
-		got := sanitizeEndpoint(old, oldContainerID)
+func TestSanitizeEndpointDropsOldShortIDAlias(t *testing.T) {
+	const oldID = "abcdef1234567890"
+	ep := engine.Endpoint{
+		IPAMConfig: json.RawMessage(`{"IPv4Address":"172.20.0.5"}`),
+		Links:      []string{"db:db"},
+		Aliases:    []string{"web", ShortID(oldID)},
+		DriverOpts: map[string]string{"k": "v"},
+		GwPriority: 7,
+	}
+	got := sanitizeEndpoint(ep, oldID)
+	want := ep
+	want.Aliases = []string{"web"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("sanitizeEndpoint = %+v, want %+v", got, want)
+	}
+}
 
-		if got.IPAMConfig == nil || got.IPAMConfig.IPv4Address != "172.20.0.5" {
-			t.Errorf("IPAMConfig not preserved: %+v", got.IPAMConfig)
+// MacAddress is configuration on API 1.44+ (the only place a user-set MAC
+// appears in inspect output), so it round-trips; the operational fields do not.
+func TestEndpointDecodeDropsRuntimeState(t *testing.T) {
+	var ep engine.Endpoint
+	in := `{"IPAMConfig":{"IPv4Address":"172.20.0.5"},"Aliases":["web"],"EndpointID":"e","NetworkID":"n","IPAddress":"172.20.0.5","MacAddress":"0a:12:34:56:78:9a"}`
+	if err := json.Unmarshal([]byte(in), &ep); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(b)
+	for _, s := range []string{"IPv4Address", `"web"`, `"MacAddress":"0a:12:34:56:78:9a"`} {
+		if !strings.Contains(out, s) {
+			t.Errorf("encoded endpoint %s lacks %s", out, s)
 		}
-		if len(got.Links) != 1 || got.Links[0] != "db:db" {
-			t.Errorf("Links not preserved: %v", got.Links)
+	}
+	for _, s := range []string{"EndpointID", "NetworkID", `"IPAddress"`} {
+		if strings.Contains(out, s) {
+			t.Errorf("encoded endpoint %s still has %s", out, s)
 		}
-		if got.DriverOpts["opt"] != "val" {
-			t.Errorf("DriverOpts not preserved: %v", got.DriverOpts)
-		}
-		if len(got.Aliases) != 1 || got.Aliases[0] != "web" {
-			t.Errorf("Aliases = %v, want [web] (old short-ID alias dropped)", got.Aliases)
-		}
-		if got.EndpointID != "" || got.NetworkID != "" || got.IPAddress != "" ||
-			got.Gateway != "" || got.MacAddress != "" {
-			t.Errorf("runtime state copied: %+v", got)
-		}
-	})
+	}
+}
 
-	t.Run("no aliases", func(t *testing.T) {
-		got := sanitizeEndpoint(&network.EndpointSettings{}, oldContainerID)
-		if len(got.Aliases) != 0 {
-			t.Errorf("Aliases = %v, want empty", got.Aliases)
+// A MAC address the user configured on an endpoint (macvlan DHCP
+// reservations, MAC-based firewall rules) must survive recreation. Inspect
+// output cannot tell a configured address from a generated one, so the only
+// generated form that is recognizable — 02:42 followed by the endpoint's IPv4
+// bytes, as older daemons derive it — is dropped so the replacement gets an
+// address matching its own IP; anything else is carried over. A self-update
+// runs old and new side by side, so there the address is never carried.
+func TestBuildReplacementEndpointMAC(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		mac             string
+		oldKeepsRunning bool
+		want            string
+	}{
+		{"user-set carried", "0a:12:34:56:78:9a", false, "0a:12:34:56:78:9a"},
+		{"random daemon-generated carried", "1e:fd:2f:76:96:49", false, "1e:fd:2f:76:96:49"},
+		{"derived from IP dropped", "02:42:0a:5d:00:03", false, ""},
+		{"02:42 prefix with other bytes carried", "02:42:0a:5d:00:99", false, "02:42:0a:5d:00:99"},
+		{"side by side never carried", "0a:12:34:56:78:9a", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := inspectFixture(t, fmt.Sprintf(`{"Id":"abcdef1234567890","Name":"/web","Image":"sha256:1",
+				"Config":{"Image":"web:1"},"HostConfig":{"NetworkMode":"net"},
+				"NetworkSettings":{"Networks":{"net":{"MacAddress":%q,"IPAddress":"10.93.0.3","Aliases":["web"]}}}}`, tc.mac))
+			cli, err := engine.New("http://docker.invalid", imageOnlyTransport(t, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := buildReplacement(context.Background(), cli, old, nil, tc.oldKeepsRunning)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nc, _ := r.body["NetworkingConfig"].(map[string]any)
+			eps, _ := nc["EndpointsConfig"].(map[string]engine.Endpoint)
+			if got := eps["net"].MacAddress; got != tc.want {
+				t.Errorf("create body MacAddress = %q, want %q", got, tc.want)
+			}
+			if got := r.endpoints["net"].MacAddress; got != tc.want {
+				t.Errorf("endpoints MacAddress = %q, want %q", got, tc.want)
+			}
+			if !reflect.DeepEqual(eps["net"].Aliases, []string{"web"}) {
+				t.Errorf("Aliases = %v, want [web]", eps["net"].Aliases)
+			}
+		})
+	}
+}
+
+// imageOnlyTransport answers image inspects with an image that has no env or
+// labels, so containerOnlyEnv/Labels keep the container's values as-is.
+func imageOnlyTransport(t *testing.T, extra map[string]string) fakeTransport {
+	return func(r *http.Request) (*http.Response, error) {
+		path := strings.TrimPrefix(r.URL.Path, "/v"+engine.PreferredAPIVersion)
+		if r.Method == http.MethodGet && strings.HasPrefix(path, "/images/") {
+			return jsonResponse(200, `{"Id":"sha256:1","Config":{"Env":[],"Labels":{}}}`), nil
 		}
-	})
+		if body, ok := extra[r.Method+" "+path]; ok {
+			return jsonResponse(200, body), nil
+		}
+		t.Errorf("unexpected request %s %s", r.Method, path)
+		return jsonResponse(404, `{"message":"no"}`), nil
+	}
+}
+
+func TestBuildReplacementPassesUnknownFieldsThrough(t *testing.T) {
+	old := inspectFixture(t, `{"Id":"abcdef1234567890","Name":"/web","Image":"sha256:1",
+		"Config":{"Image":"web:1","Hostname":"web","MacAddress":"02:42:00","Env":["A=1"],"Labels":{}},
+		"HostConfig":{"NetworkMode":"bridge","Memory":9007199254740993,"FutureField":{"x":1},"ContainerIDFile":"/tmp/id","ConsoleSize":[0,0]}}`)
+	cli, err := engine.New("http://docker.invalid", imageOnlyTransport(t, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := buildReplacement(context.Background(), cli, old, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	host, _ := r.body["HostConfig"].(map[string]any)
+	if _, ok := host["FutureField"]; !ok {
+		t.Errorf("HostConfig lost FutureField: %v", host)
+	}
+	if host["Memory"] != json.Number("9007199254740993") {
+		t.Errorf("Memory = %#v, want json.Number 9007199254740993", host["Memory"])
+	}
+	for _, k := range []string{"ContainerIDFile", "ConsoleSize"} {
+		if _, ok := host[k]; ok {
+			t.Errorf("HostConfig still has %s", k)
+		}
+	}
+	if r.body["Hostname"] != "web" {
+		t.Errorf("Hostname = %v, want web", r.body["Hostname"])
+	}
+	if _, ok := r.body["MacAddress"]; ok {
+		t.Error("body still has MacAddress")
+	}
+	if env, _ := r.body["Env"].([]string); !reflect.DeepEqual(env, []string{"A=1"}) {
+		t.Errorf("Env = %#v, want [A=1]", r.body["Env"])
+	}
+	b, err := json.Marshal(r.body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"Memory":9007199254740993`) {
+		t.Errorf("encoded body does not carry Memory exactly: %s", b)
+	}
+
+	// The inspect data must be left intact for retries and rollbacks.
+	if _, ok := old.Raw["Config"].(map[string]any)["MacAddress"]; !ok {
+		t.Error("old.Raw Config was mutated")
+	}
+	if _, ok := old.Raw["HostConfig"].(map[string]any)["ContainerIDFile"]; !ok {
+		t.Error("old.Raw HostConfig was mutated")
+	}
+}
+
+// A user-set hostname survives recreation in every network mode the daemon
+// accepts it in — including host and none, which only reject it in the CLI's
+// imagination. Only a container: mode (shares another container's hostname)
+// and the daemon's default hostname (the old short ID) are dropped.
+func TestBuildReplacementDropsDefaultHostname(t *testing.T) {
+	for _, tc := range []struct {
+		mode     string
+		hostname string
+		keep     bool
+	}{
+		{"bridge", "abcdef123456", false}, // ShortID of the old container: daemon default
+		{"bridge", "web", true},           // user-set
+		{"host", "web", true},
+		{"none", "web", true},
+		{"none", "abcdef123456", false},
+		{"container:abc", "web", false},
+	} {
+		old := inspectFixture(t, fmt.Sprintf(`{"Id":"abcdef1234567890","Name":"/web","Image":"sha256:1",
+			"Config":{"Image":"web:1","Hostname":%q},"HostConfig":{"NetworkMode":%q}}`, tc.hostname, tc.mode))
+		rt := imageOnlyTransport(t, map[string]string{"GET /containers/abc/json": `{"Id":"abc123"}`})
+		cli, err := engine.New("http://docker.invalid", rt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := buildReplacement(context.Background(), cli, old, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := r.body["Hostname"]
+		if tc.keep && got != tc.hostname {
+			t.Errorf("%s hostname %q: got %v, want kept", tc.mode, tc.hostname, got)
+		}
+		if !tc.keep && ok {
+			t.Errorf("%s hostname %q: still in body, want dropped", tc.mode, tc.hostname)
+		}
+	}
+}
+
+func TestBuildReplacementContainerNetns(t *testing.T) {
+	old := inspectFixture(t, `{"Id":"abcdef1234567890","Name":"/web","Image":"sha256:1",
+		"Config":{"Image":"web:1","Hostname":"web","ExposedPorts":{"80/tcp":{}}},
+		"HostConfig":{"NetworkMode":"container:abc","PortBindings":{"80/tcp":[{"HostPort":"80"}]},"PublishAllPorts":true}}`)
+	rt := imageOnlyTransport(t, map[string]string{"GET /containers/abc/json": `{"Id":"abc123"}`})
+	cli, err := engine.New("http://docker.invalid", rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := buildReplacement(context.Background(), cli, old, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, k := range []string{"Hostname", "ExposedPorts"} {
+		if _, ok := r.body[k]; ok {
+			t.Errorf("body still has %s", k)
+		}
+	}
+	host, _ := r.body["HostConfig"].(map[string]any)
+	if _, ok := host["PortBindings"]; ok {
+		t.Error("HostConfig still has PortBindings")
+	}
+	if host["PublishAllPorts"] != false {
+		t.Errorf("PublishAllPorts = %v, want false", host["PublishAllPorts"])
+	}
+	if host["NetworkMode"] != "container:abc123" {
+		t.Errorf("NetworkMode = %v, want container:abc123", host["NetworkMode"])
+	}
+}
+
+func TestBuildReplacementNetworks(t *testing.T) {
+	old := inspectFixture(t, `{"Id":"abcdef1234567890","Name":"/web","Image":"sha256:1",
+		"Config":{"Image":"web:1"},"HostConfig":{"NetworkMode":"bridge"},
+		"NetworkSettings":{"Networks":{"b":{"Aliases":["x"]},"a":{"Aliases":["y"]}}}}`)
+	cli, err := engine.New("http://docker.invalid", imageOnlyTransport(t, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := buildReplacement(context.Background(), cli, old, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nc, _ := r.body["NetworkingConfig"].(map[string]any)
+	eps, _ := nc["EndpointsConfig"].(map[string]engine.Endpoint)
+	if len(eps) != 1 || !reflect.DeepEqual(eps["a"].Aliases, []string{"y"}) {
+		t.Errorf("EndpointsConfig = %+v, want only a", eps)
+	}
+	if !reflect.DeepEqual(r.additionalNetworks, []string{"b"}) {
+		t.Errorf("additionalNetworks = %v, want [b]", r.additionalNetworks)
+	}
+	if !reflect.DeepEqual(r.endpoints["b"].Aliases, []string{"x"}) {
+		t.Errorf("endpoints[b] = %+v, want aliases [x]", r.endpoints["b"])
+	}
 }

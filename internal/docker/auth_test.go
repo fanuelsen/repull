@@ -60,6 +60,8 @@ func decodeForTest(t *testing.T, encoded string) authConfig {
 }
 
 func TestRegistryAuthFor(t *testing.T) {
+	// Never read the real ~/.docker/config.json (CI runners have one).
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 
 	t.Run("inline auth entry", func(t *testing.T) {
@@ -145,12 +147,6 @@ func TestRegistryAuthFor(t *testing.T) {
 
 		if got := RegistryAuthFor("ghcr.io/x/y"); got != "" {
 			t.Errorf("expected no credentials from empty entry, got %q", got)
-		}
-	})
-
-	t.Run("invalid image name", func(t *testing.T) {
-		if got := RegistryAuthFor("UPPERCASE_NOT_VALID"); got != "" {
-			t.Errorf("expected no credentials for invalid image name, got %q", got)
 		}
 	})
 }

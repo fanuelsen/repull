@@ -60,7 +60,9 @@ func decodeForTest(t *testing.T, encoded string) authConfig {
 }
 
 func TestRegistryAuthFor(t *testing.T) {
-	// Never read the real ~/.docker/config.json (CI runners have one).
+	// Never read the real ~/.docker/config.json (CI runners have one), and
+	// never print a password or encoded auth in a failure message: a
+	// public CI log would show it.
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 
@@ -73,7 +75,7 @@ func TestRegistryAuthFor(t *testing.T) {
 		}
 		auth := decodeForTest(t, encoded)
 		if auth.Username != "user" || auth.Password != "secret" {
-			t.Errorf("got %s:%s, want user:secret", auth.Username, auth.Password)
+			t.Errorf("got username %q, want %q; password not printed", auth.Username, "user")
 		}
 	})
 
@@ -86,7 +88,7 @@ func TestRegistryAuthFor(t *testing.T) {
 		}
 		auth := decodeForTest(t, encoded)
 		if auth.Username != "hubuser" || auth.Password != "hubpass" {
-			t.Errorf("got %s:%s, want hubuser:hubpass", auth.Username, auth.Password)
+			t.Errorf("got username %q, want %q; password not printed", auth.Username, "hubuser")
 		}
 	})
 
@@ -103,7 +105,7 @@ func TestRegistryAuthFor(t *testing.T) {
 
 		auth := decodeForTest(t, RegistryAuthFor("ghcr.io/x/y"))
 		if auth.Username != "u" || auth.Password != "p" {
-			t.Errorf("got %s:%s, want u:p", auth.Username, auth.Password)
+			t.Errorf("got username %q, want %q; password not printed", auth.Username, "u")
 		}
 	})
 
@@ -112,7 +114,7 @@ func TestRegistryAuthFor(t *testing.T) {
 
 		auth := decodeForTest(t, RegistryAuthFor("ghcr.io/x/y"))
 		if auth.Username != "user" || auth.Password != "pa:ss:word" {
-			t.Errorf("got %s:%s, want user:pa:ss:word", auth.Username, auth.Password)
+			t.Errorf("got username %q, want %q; password not printed", auth.Username, "user")
 		}
 	})
 
@@ -121,7 +123,7 @@ func TestRegistryAuthFor(t *testing.T) {
 
 		auth := decodeForTest(t, RegistryAuthFor("ghcr.io/x/y"))
 		if auth.Username != "u" || auth.Password != "p" {
-			t.Errorf("got %s:%s, want u:p", auth.Username, auth.Password)
+			t.Errorf("got username %q, want %q; password not printed", auth.Username, "u")
 		}
 	})
 
@@ -129,7 +131,7 @@ func TestRegistryAuthFor(t *testing.T) {
 		writeDockerConfig(t, `{"auths": {"ghcr.io": {"auth": "`+b64("u:p")+`"}}}`)
 
 		if got := RegistryAuthFor("registry.example.com/app"); got != "" {
-			t.Errorf("expected no credentials for unrelated registry, got %q", got)
+			t.Errorf("expected no credentials for unrelated registry, got some (value not printed)")
 		}
 	})
 
@@ -137,7 +139,7 @@ func TestRegistryAuthFor(t *testing.T) {
 		t.Setenv("DOCKER_CONFIG", t.TempDir())
 
 		if got := RegistryAuthFor("nginx"); got != "" {
-			t.Errorf("expected no credentials without config file, got %q", got)
+			t.Errorf("expected no credentials without config file, got some (value not printed)")
 		}
 	})
 
@@ -146,7 +148,7 @@ func TestRegistryAuthFor(t *testing.T) {
 		writeDockerConfig(t, `{"auths": {"ghcr.io": {}}, "credsStore": "desktop"}`)
 
 		if got := RegistryAuthFor("ghcr.io/x/y"); got != "" {
-			t.Errorf("expected no credentials from empty entry, got %q", got)
+			t.Errorf("expected no credentials from empty entry, got some (value not printed)")
 		}
 	})
 }

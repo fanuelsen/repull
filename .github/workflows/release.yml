@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          fetch-depth: 0  # history and tags, for the release notes
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -66,33 +68,38 @@ jobs:
           build-args: |
             VERSION=${{ github.ref_name }}
 
+      - name: Release notes
+        run: |
+          {
+            sh scripts/release-notes.sh "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY"
+            # ~~~ fences: backticks would be command substitution in this heredoc
+            cat <<EOF
+
+          ## Docker Image
+          ~~~bash
+          docker pull ghcr.io/$GITHUB_REPOSITORY:$GITHUB_REF_NAME
+          # or
+          docker pull fanuelsen/repull:$GITHUB_REF_NAME
+          ~~~
+
+          ## Binary
+          Download \`repull\` and \`repull.sha256\` from assets below.
+
+          ~~~bash
+          sha256sum -c repull.sha256
+          chmod +x repull
+          sudo mv repull /usr/local/bin/repull
+          ~~~
+          EOF
+          } > notes.md
+          cat notes.md
+
       - name: Create Release
         uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3
         with:
           files: |
             repull
             repull.sha256
-          body: |
-            ## Repull ${{ github.ref_name }}
-
-            ### Docker Image (GitHub Container Registry)
-            ```bash
-            docker pull ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-            ```
-
-            ### Docker Image (Docker Hub)
-            ```bash
-            docker pull fanuelsen/repull:${{ github.ref_name }}
-            ```
-
-            ### Binary
-            Download `repull` from assets below.
-
-            ### Install
-            ```bash
-            sha256sum -c repull.sha256
-            chmod +x repull
-            sudo mv repull /usr/local/bin/repull
-            ```
+          body_path: notes.md
           draft: false
           prerelease: false

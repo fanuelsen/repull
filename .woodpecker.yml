@@ -66,12 +66,13 @@ steps:
         - tag
         - push
 
-  # Step 4: Auto-tag patch release on push to main
+  # Step 4: Auto-tag patch release on push to main, when what ships changed
   auto-tag:
     image: alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
     commands:
       - apk add --no-cache git
-      - git fetch --tags
+      # A shallow clone may lack the last tag's tree to diff against.
+      - if [ "$$(git rev-parse --is-shallow-repository)" = true ]; then git fetch --unshallow --tags; else git fetch --tags; fi
       - |
         if git tag --points-at HEAD | grep -q '^v'; then
           echo "HEAD already has a version tag, skipping"
@@ -81,6 +82,12 @@ steps:
         git config user.email "ci@repull"
         git config user.name "Woodpecker CI"
         LATEST=$$(git tag -l 'v*' | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n1)
+        # Docs, CI and Renovate config changes are not releases. A Go image
+        # bump is: it changes the Dockerfile pin, and brings stdlib fixes.
+        if [ -n "$$LATEST" ] && git diff --quiet "v$$LATEST" HEAD -- cmd internal go.mod Dockerfile; then
+          echo "No change to cmd/, internal/, go.mod or Dockerfile since v$$LATEST, not releasing"
+          exit 0
+        fi
         if [ -z "$$LATEST" ]; then
           NEW_TAG="v0.1.0"
         else
@@ -134,7 +141,37 @@ steps:
       event:
         - tag
 
-  # Step 6: Create Forgejo release with binary
+  # Step 6: Release notes from the commits since the previous tag
+  release-notes:
+    image: alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+    commands:
+      - apk add --no-cache git
+      - if [ "$$(git rev-parse --is-shallow-repository)" = true ]; then git fetch --unshallow --tags; else git fetch --tags; fi
+      - |
+        {
+          sh scripts/release-notes.sh "${CI_COMMIT_TAG}" "${CI_FORGE_URL}/${CI_REPO}"
+          cat <<'EOF'
+
+        ## Docker Image
+        ```bash
+        docker pull fanuelsen/repull:${CI_COMMIT_TAG}
+        ```
+
+        ## Binary
+        Download `repull` from assets below.
+
+        ```bash
+        chmod +x repull
+        sudo mv repull /usr/local/bin/repull
+        ```
+        EOF
+        } > notes.md
+        cat notes.md
+    when:
+      event:
+        - tag
+
+  # Step 7: Create Forgejo release with binary
   forgejo-release:
     image: woodpeckerci/plugin-release:0.3.3@sha256:26c8dec7b8b384d44b1c44cd0b041648feae80e0ba506da6f74a0a0b6ad05538
     settings:
@@ -144,22 +181,7 @@ steps:
       files:
         - repull
       title: "Repull ${CI_COMMIT_TAG}"
-      note: |
-        ## Repull ${CI_COMMIT_TAG}
-
-        ### Docker Image
-        ```bash
-        docker pull fanuelsen/repull:${CI_COMMIT_TAG}
-        ```
-
-        ### Binary
-        Download `repull` from assets below.
-
-        ### Install
-        ```bash
-        chmod +x repull
-        sudo mv repull /usr/local/bin/repull
-        ```
+      note: notes.md
       checksum:
         - sha256
       file_exists: skip

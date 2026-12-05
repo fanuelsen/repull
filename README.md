@@ -232,7 +232,7 @@ id=$(docker create repull:verify) && docker cp "$id":/repull ./repull-verify && 
 sha256sum ./repull-verify   # compare with /repull copied out of the published image the same way
 ```
 
-CI (`.woodpecker.yml`) runs the tests on every pull request, on `main` and on tags. Every push to `main` that passes is tagged as the next patch release; a `v*` tag builds the image from the Dockerfile and publishes it with the binary.
+CI (`.woodpecker.yml`) runs the tests on every pull request, on `main` and on tags. A push to `main` that passes is tagged as the next patch release when it changes what ships (`cmd/`, `internal/`, `go.mod` or the `Dockerfile`); docs, CI and Renovate config changes are not released. A `v*` tag builds the image from the Dockerfile and publishes it with the binary, and the release notes list the commits since the previous tag (`scripts/release-notes.sh`).
 
 ## Docker Images
 

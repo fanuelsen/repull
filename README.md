@@ -253,3 +253,5 @@ The scope is intentionally minimal: no web UI, no orchestrator support, no plugi
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+The Go gopher was designed by Renée French and is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The repull logo is derived from it.

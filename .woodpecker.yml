@@ -68,7 +68,7 @@ steps:
 
   # Step 4: Auto-tag patch release on push to main, when what ships changed
   auto-tag:
-    image: alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+    image: alpine:3.25.1@sha256:d9cf96350ec9866cddd85dd2e5aabdde338cd3171de5cac73f2d3f02f3eb21e6
     commands:
       - apk add --no-cache git
       # A shallow clone may lack the last tag's tree to diff against.
@@ -143,7 +143,7 @@ steps:
 
   # Step 6: Release notes from the commits since the previous tag
   release-notes:
-    image: alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+    image: alpine:3.25.1@sha256:d9cf96350ec9866cddd85dd2e5aabdde338cd3171de5cac73f2d3f02f3eb21e6
     commands:
       - apk add --no-cache git
       - if [ "$$(git rev-parse --is-shallow-repository)" = true ]; then git fetch --unshallow --tags; else git fetch --tags; fi
